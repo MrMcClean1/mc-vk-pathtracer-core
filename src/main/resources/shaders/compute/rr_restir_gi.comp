@@ -1,0 +1,105 @@
+#version 430
+// Spatiotemporal ReSTIR GI/DI Reservoir Reuse Compute Shader (5-tap Vogel disk spatial + temporal MIS).
+// Runs directly on raw 1-spp HDR lighting + G-buffer before SVGF/DLSS-RR so caves and torch-lit bases converge fast.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba16f, binding = 0) uniform readonly image2D uLight;
+layout(rgba16f, binding = 1) uniform readonly image2D uGeom;
+layout(rgba32f, binding = 2) uniform readonly image2D uPrevReservoir; // rgb = radiance estimate, a = history M
+layout(rgba16f, binding = 3) uniform readonly image2D uPrevGeom;
+layout(rgba32f, binding = 4) uniform writeonly image2D outReservoir;
+layout(rgba16f, binding = 5) uniform writeonly image2D outRestirLight;
+
+uniform ivec2 uResolution;
+uniform vec3  uCamForward, uCamRight, uCamUp;
+uniform float uTanHalfFov;
+uniform vec3  uPrevForward, uPrevRight, uPrevUp;
+uniform float uPrevTanHalfFov;
+uniform vec3  uEyeDelta;
+uniform int   uHistoryValid;
+uniform int   uFrame;
+
+vec3 octDecode(vec2 e) {
+    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    return normalize(n);
+}
+
+float lum(vec3 c) { return max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0); }
+
+vec3 rayDir(vec2 pixel, vec3 f, vec3 r, vec3 u, float tanHalf) {
+    vec2 ndc = (pixel + 0.5) / vec2(uResolution) * 2.0 - 1.0;
+    float aspect = float(uResolution.x) / float(uResolution.y);
+    return normalize(f + ndc.x * tanHalf * aspect * r + ndc.y * tanHalf * u);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= uResolution.x || px.y >= uResolution.y) return;
+
+    vec4 g = imageLoad(uGeom, px);
+    vec3 cur = max(imageLoad(uLight, px).rgb, vec3(0.0));
+    if (g.w < 0.5) {
+        imageStore(outReservoir, px, vec4(0.0));
+        imageStore(outRestirLight, px, vec4(cur, 1.0));
+        return;
+    }
+
+    vec3 n = octDecode(g.xy);
+    bool isEnt = g.w >= 1.5;
+    bool isPlant = g.w < 0.9;
+    vec3 pos = rayDir(vec2(px), uCamForward, uCamRight, uCamUp, uTanHalfFov) * g.z;
+    vec3 prevPos = pos + uEyeDelta;
+
+    // 1. Temporal reservoir reprojection with strict normal/plane/entity-isolation check (clamped M <= 20)
+    vec3 resRad = cur;
+    float resM = 1.0;
+    float maxM = isEnt ? 4.0 : 20.0;
+    float z = dot(prevPos, uPrevForward);
+    if (uHistoryValid != 0 && z > 0.05) {
+        float aspect = float(uResolution.x) / float(uResolution.y);
+        vec2 ndc = vec2(dot(prevPos, uPrevRight) / (z * uPrevTanHalfFov * aspect),
+                        dot(prevPos, uPrevUp) / (z * uPrevTanHalfFov));
+        ivec2 q = ivec2(floor((ndc * 0.5 + 0.5) * vec2(uResolution)));
+        if (q.x >= 0 && q.y >= 0 && q.x < uResolution.x && q.y < uResolution.y) {
+            vec4 pg = imageLoad(uPrevGeom, q);
+            if (pg.w > 0.5 && (pg.w >= 1.5) == isEnt && (pg.w < 0.9) == isPlant && dot(octDecode(pg.xy), n) >= 0.92) {
+                vec3 qPos = rayDir(vec2(q), uPrevForward, uPrevRight, uPrevUp, uPrevTanHalfFov) * pg.z;
+                float tol = 0.06 + 0.02 * g.z;
+                if (abs(dot(qPos - prevPos, n)) <= tol) {
+                    vec4 prevR = imageLoad(uPrevReservoir, q);
+                    float pm = min(prevR.a, maxM - 1.0);
+                    if (pm > 0.0 && all(greaterThanEqual(prevR.rgb, vec3(0.0)))) {
+                        float totM = pm + 1.0;
+                        resRad = (prevR.rgb * pm + cur) / totM;
+                        resM = min(totM, maxM);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 5-tap Vogel-disk spatial reservoir reuse with pairwise MIS weight & firefly guard
+    vec3 spSum = resRad * resM;
+    float spW = resM;
+    if (!isEnt) {
+        float baseAng = fract(sin(dot(vec2(px) + float(uFrame & 63), vec2(12.9898, 78.233))) * 43758.5453) * 6.2831853;
+        for (int i = 0; i < 5; i++) {
+            float rad = sqrt((float(i) + 0.5) / 5.0) * 8.0;
+            float ang = baseAng + float(i) * 2.3999632;
+            ivec2 q = clamp(px + ivec2(round(vec2(cos(ang), sin(ang)) * rad)), ivec2(0), uResolution - 1);
+            vec4 qg = imageLoad(uGeom, q);
+            if (qg.w < 0.5 || (qg.w >= 1.5) || (qg.w < 0.9) != isPlant) continue;
+            if (dot(octDecode(qg.xy), n) < 0.93) continue;
+            if (abs(qg.z - g.z) > 0.15 + 0.03 * g.z) continue;
+            vec3 qL = max(imageLoad(uLight, q).rgb, vec3(0.0));
+            // Pairwise MIS balance weight: dampen huge fireflies relative to center estimate
+            float ratio = lum(qL) / max(lum(resRad) + 0.15, 0.15);
+            float mis = 1.0 / (1.0 + 0.35 * max(ratio - 2.0, 0.0));
+            spSum += qL * mis;
+            spW += mis;
+        }
+    }
+    vec3 outRad = max(spSum / max(spW, 1.0), vec3(0.0));
+    imageStore(outReservoir, px, vec4(resRad, resM));
+    imageStore(outRestirLight, px, vec4(outRad, 1.0));
+}

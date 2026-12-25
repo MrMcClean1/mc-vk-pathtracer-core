@@ -1,0 +1,14 @@
+plugins {
+    id 'java-library'
+}
+group = 'com.mrmcclean'
+version = '1.0.0'
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(21) }
+}
+repositories { mavenCentral() }
+dependencies {
+    compileOnly 'org.lwjgl:lwjgl:3.3.3'
+    compileOnly 'org.lwjgl:lwjgl-vulkan:3.3.3'
+    compileOnly 'org.lwjgl:lwjgl-opengl:3.3.3'
+}
